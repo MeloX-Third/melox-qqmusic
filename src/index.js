@@ -273,15 +273,16 @@
   }
 
   async function detailPage(host, page, pageSize, module, method, params, listKey, totalKey) {
-    const offset = (page - 1) * pageSize;
+    const limit = Math.min(pageSize, 30);
+    const offset = (page - 1) * limit;
     if (!Number.isSafeInteger(offset) || offset > 2147483647) fail('NOT_FOUND');
     const rows = [];
     let first;
     let total;
     let full = false;
     // Fetch small chunks to keep the upstream responses within the host HTTP limit.
-    while (rows.length < pageSize) {
-      const size = Math.min(10, pageSize - rows.length);
+    while (rows.length < limit) {
+      const size = Math.min(10, limit - rows.length);
       const data = await catalogRequest(host, module, method, params(offset + rows.length, size));
       first ??= data;
       total ??= count(data[totalKey]);

@@ -78,3 +78,17 @@ test('catalog pages preserve stable IDs and playlist member order including repe
   assert.deepEqual(Array.from(detail.tracks.items, item => item.id), ['repeated', 'repeated']);
   assert.equal(detail.tracks.hasMore, true);
 });
+
+test('large collection pages stay within the request quota without skipping offsets', async () => {
+  const offsets = [];
+  const detail = await plugin.playlistDetail('42', 2, 100, { http: { async request({ body }) {
+    const { song_begin: offset, song_num: limit } = JSON.parse(body).req_0.param;
+    offsets.push(offset);
+    return withQrc({ dirinfo: { id: 42, title: 'List' }, total_song_num: 120,
+      songlist: Array.from({ length: limit }, (_, i) => ({ mid: `track${offset + i}`, name: 'Song' })) });
+  } } });
+  assert.deepEqual(offsets, [30, 40, 50]);
+  assert.equal(detail.tracks.items.length, 30);
+  assert.equal(detail.tracks.pageSize, 100);
+  assert.equal(detail.tracks.hasMore, true);
+});
