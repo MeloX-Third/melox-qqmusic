@@ -285,7 +285,7 @@
       const size = Math.min(10, limit - rows.length);
       const data = await catalogRequest(host, module, method, params(offset + rows.length, size));
       first ??= data;
-      total ??= count(data[totalKey]);
+      total ??= count(typeof totalKey === 'function' ? totalKey(data) : data[totalKey]);
       const chunk = list(data[listKey]).slice(0, size);
       rows.push(...chunk);
       full = chunk.length === size;
@@ -351,6 +351,28 @@
       const summary = artist({ mid: id, name: reference?.name ?? verifiedArtistNames.get(id) ?? id,
         songNum: data.tracks.total });
       return { summary, tracks: data.tracks };
+    },
+    async rankings(page, pageSize, host) {
+      const data = await request(host, 'https://c.y.qq.com/v8/fcg-bin/fcg_myqq_toplist.fcg?format=json');
+      if (data?.code !== 0 || !Array.isArray(data.data?.topList)) fail('NETWORK_REQUEST_FAILED');
+      const rows = data.data.topList.flatMap(row => {
+        const id = count(row?.id);
+        const title = label(row?.topTitle, 1024);
+        if (!id || !title) return [];
+        const cover = /^https?:\/\/y\.gtimg\.cn(\/music\/photo_new\/[A-Za-z0-9._-]+)$/.exec(row.picUrl);
+        return [{ id: String(id), title, ...(cover ? { artworkUrl: `https://y.gtimg.cn${cover[1]}` } : {}) }];
+      });
+      const offset = (page - 1) * pageSize;
+      return { items: rows.slice(offset, offset + pageSize), page, pageSize, total: rows.length,
+        hasMore: offset + pageSize < rows.length };
+    },
+    async rankingTracks(id, page, pageSize, host) {
+      const topId = count(id);
+      if (!topId) fail('NOT_FOUND');
+      const result = await detailPage(host, page, pageSize, 'music.musicToplist.Toplist', 'GetDetail',
+        (offset, num) => ({ topId, offset, num, withTags: true }), 'songInfoList', data => data.data?.totalNum);
+      if (count(result.first?.data?.topId) !== topId) fail('NOT_FOUND');
+      return result.tracks;
     },
     async lyrics(item, host) {
       if (!validMid(item.id)) return { lines: [] };

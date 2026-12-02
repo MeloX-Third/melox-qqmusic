@@ -92,3 +92,20 @@ test('large collection pages stay within the request quota without skipping offs
   assert.equal(detail.tracks.pageSize, 100);
   assert.equal(detail.tracks.hasMore, true);
 });
+
+test('rankings use the public directory and carry upstream track continuation', async () => {
+  const host = { http: { async request({ body }) {
+    if (!body) return { status: 200, body: JSON.stringify({ code: 0, data: {
+      topList: [{ id: 26, topTitle: 'Ranking', picUrl: 'http://y.gtimg.cn/music/photo_new/rank.jpg' }],
+    } }) };
+    const { method, param } = JSON.parse(body).req_0;
+    assert.equal(method, 'GetDetail');
+    assert.equal(param.offset, 1);
+    return withQrc({ data: { topId: 26, totalNum: 10 }, songInfoList: [{ mid: 'song', name: 'Track' }] });
+  } } };
+  const ranking = (await plugin.rankings(1, 10, host)).items[0];
+  assert.equal(ranking.artworkUrl, 'https://y.gtimg.cn/music/photo_new/rank.jpg');
+  const page = await plugin.rankingTracks(ranking.id, 2, 1, host);
+  assert.equal(page.items[0].id, 'song');
+  assert.equal(page.hasMore, true);
+});

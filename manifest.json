@@ -1,7 +1,7 @@
 {
   "id": "org.melox.qqmusic",
   "name": "QQ音乐",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "apiVersion": 1,
   "entry": "index.js",
   "capabilities": [
@@ -9,13 +9,15 @@
     "lyrics",
     "playlists",
     "albums",
-    "artists"
+    "artists",
+    "rankings"
   ],
   "networkDomains": [
     "u.y.qq.com",
     "c.y.qq.com",
     "y.qq.com",
     "music-file.y.qq.com",
-    "qpic.y.qq.com"
+    "qpic.y.qq.com",
+    "y.gtimg.cn"
   ]
 }
