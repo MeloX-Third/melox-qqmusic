@@ -24,7 +24,10 @@ const assetPath = join(dist, assetName);
 rmSync(dist, { recursive: true, force: true });
 mkdirSync(packageDir, { recursive: true });
 copyFileSync(join(root, "manifest.json"), join(packageDir, "manifest.json"));
-copyFileSync(join(root, "src/index.js"), join(packageDir, "index.js"));
+const sources = ["vendor/fflate.js", "src/qrc-blocks.js", "src/index.js"];
+const license = readFileSync(join(root, "vendor/fflate.LICENSE"), "utf8");
+const entry = sources.map(name => readFileSync(join(root, name), "utf8")).join("\n");
+writeFileSync(join(packageDir, "index.js"), `/*\n${license}*/\n${entry}`);
 
 const hashes = {};
 for (const name of ["manifest.json", "index.js"]) {

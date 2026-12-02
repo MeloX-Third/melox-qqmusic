@@ -3,7 +3,9 @@ import {readFileSync} from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
 const context = vm.createContext({});
-vm.runInContext(readFileSync(new URL('../src/index.js', import.meta.url), 'utf8'), context);
+for (const path of ['vendor/fflate.js', 'src/qrc-blocks.js', 'src/index.js']) {
+  vm.runInContext(readFileSync(new URL(`../${path}`, import.meta.url), 'utf8'), context);
+}
 const plugin = context.meloxPlugin;
 
 test('search retains source identity and capped paging', async () => {
@@ -28,4 +30,32 @@ test('lyrics decodes UTF-8 in the isolated script and attaches translation', asy
   assert.equal(result.lines[0].timeMs, 1500);
   assert.equal(result.lines[0].text, '原文');
   assert.equal(result.lines[0].translation, '译文');
+});
+
+const withQrc = data => ({ status: 200, body: JSON.stringify({ code: 0, req_0: { code: 0, data } }) });
+
+test('QRC decodes encrypted words and aligns timed annotations', async () => {
+  const encrypted = 'd6a2be95d6447372e4af33418888e8181de593ceb49bb10b8036fdfc3ac9cde73bf6986dccdfd64d';
+  const result = await plugin.lyrics({ id: 'abc' }, { http: { async request({ url, body }) {
+    assert.equal(new URL(url).hostname, 'u.y.qq.com');
+    assert.equal(JSON.parse(body).req_0.param.songMid, 'abc');
+    return withQrc({ lyric: encrypted, trans: '[00:01.00]Hello', roma: '[1000,1000]ni hao' });
+  } } });
+  assert.deepEqual(JSON.parse(JSON.stringify(result)), { lines: [{ timeMs: 1000, durationMs: 1000,
+    text: '你好', translation: 'Hello', romanization: 'ni hao', syllables: [
+      { text: '你', startTimeMs: 1000, endTimeMs: 1400 },
+      { text: '好', startTimeMs: 1400, endTimeMs: 2000 },
+    ] }] });
+});
+
+test('corrupt QRC falls back to the line-synced endpoint', async () => {
+  const calls = [];
+  const result = await plugin.lyrics({ id: 'abc' }, { http: { async request({ url }) {
+    const domain = new URL(url).hostname;
+    calls.push(domain);
+    return domain === 'u.y.qq.com' ? withQrc({ lyric: '0000000000000000' })
+      : { status: 200, body: JSON.stringify({ lyric: Buffer.from('[00:01.00]Hello').toString('base64') }) };
+  } } });
+  assert.deepEqual(calls, ['u.y.qq.com', 'c.y.qq.com']);
+  assert.equal(result.lines[0].text, 'Hello');
 });
