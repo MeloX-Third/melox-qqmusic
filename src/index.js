@@ -24,6 +24,40 @@
     return name ? { name, ...(validMid(id) ? { id } : {}) } : null;
   }
 
+  const qualityRank = ['standard', 'high', 'lossless', 'hiResolution', 'immersive', 'master'];
+  function qualityHint(row) {
+    const file = row.file ?? row.fileInfo ?? row.songFile;
+    const candidates = [];
+    function readVariant(variant, direct = false) {
+      if (!variant || typeof variant !== 'object') return;
+      const raw = count(variant.bitrate ?? variant.br);
+      const bitrate = raw > 0 && raw <= 2147483647 ? (raw < 10000 ? raw * 1000 : raw) : undefined;
+      const format = [variant.format, variant.file_type, variant.type, variant.ext].join(' ').toLowerCase();
+      let tier;
+      if (format.includes('master')) tier = 'master';
+      else if (/atmos|spatial/.test(format)) tier = 'immersive';
+      else if (/hi[_-]?res/.test(format)) tier = 'hiResolution';
+      else if (/flac|lossless/.test(format)) tier = 'lossless';
+      else if (format.includes('320') || bitrate >= 256000) tier = 'high';
+      else if (bitrate || (!direct && format.trim())) tier = 'standard';
+      if (tier) candidates.push({ bestQuality: tier, ...(bitrate ? { bestBitrate: bitrate } : {}) });
+    }
+    if (file) {
+      for (const [key, bestQuality, bestBitrate] of [
+        ['size_hires', 'hiResolution', 1411200], ['size_flac', 'lossless', 1000000],
+        ['size_320mp3', 'high', 320000], ['size_128mp3', 'standard'],
+        ['size_96aac', 'standard'], ['size_48aac', 'standard'],
+      ]) {
+        if (count(file[key]) > 0) candidates.push({ bestQuality, ...(bestBitrate ? { bestBitrate } : {}) });
+      }
+      const modern = file.size_new && typeof file.size_new === 'object' ? Object.values(file.size_new) : [];
+      for (const variant of [...modern, ...list(file.size)]) readVariant(variant);
+    }
+    if (candidates.length === 0) readVariant(file ?? row, true);
+    return candidates.sort((a, b) => qualityRank.indexOf(b.bestQuality) - qualityRank.indexOf(a.bestQuality) ||
+      (b.bestBitrate ?? 0) - (a.bestBitrate ?? 0))[0];
+  }
+
   function track(row) {
     const id = [row?.mid, row?.songmid, row?.songMid, row?.mid?.song].find(validMid);
     if (!id) return null;
@@ -33,7 +67,7 @@
     const albumId = [row.album?.mid, row.albummid, row.albumMid].find(validMid);
     const albumName = label(row.album?.name ?? row.albumname, 1024);
     const durationMs = Math.round(Number(row.interval ?? row.duration) * 1000);
-    return { id, title, artists: artists.length ? artists : [{ name: '未知歌手' }],
+    return { id, title, ...qualityHint(row), artists: artists.length ? artists : [{ name: '未知歌手' }],
       ...(albumName ? { album: { name: albumName, ...(albumId ? { id: albumId } : {}) } } : {}),
       ...(albumId ? { artworkUrl: `https://y.qq.com/music/photo_new/T002R300x300M000${albumId}.jpg?max_age=2592000` } : {}),
       ...(durationMs > 0 && durationMs <= 86400000 ? { durationMs } : {}) };

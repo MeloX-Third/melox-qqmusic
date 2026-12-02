@@ -109,3 +109,17 @@ test('rankings use the public directory and carry upstream track continuation', 
   assert.equal(page.items[0].id, 'song');
   assert.equal(page.hasMore, true);
 });
+
+test('track cards retain file quality and normalize upstream bitrate units', async () => {
+  const result = await plugin.search('example', 1, 5, { http: { async request() {
+    return withQrc({ meta: { sum: 3 }, body: { song: { list: [
+      { mid: 'one', file: { size_flac: 42, size_new: { high: { ext: 'hi-res', br: 1412 } } } },
+      { mid: 'two', file: { size_320mp3: 42 } },
+      { mid: 'three', file: {} },
+    ] } } });
+  } } });
+  assert.equal(result.items[0].bestQuality, 'hiResolution');
+  assert.equal(result.items[0].bestBitrate, 1412000);
+  assert.equal(result.items[1].bestQuality, 'high');
+  assert.equal(result.items[2].bestQuality, undefined);
+});
