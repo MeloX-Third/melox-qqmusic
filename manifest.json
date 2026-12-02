@@ -1,9 +1,19 @@
 {
   "id": "org.melox.qqmusic",
   "name": "QQ音乐",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "apiVersion": 1,
   "entry": "index.js",
-  "capabilities": ["search", "lyrics"],
-  "networkDomains": ["u.y.qq.com", "c.y.qq.com", "y.qq.com"]
+  "capabilities": [
+    "search",
+    "lyrics",
+    "playback"
+  ],
+  "networkDomains": [
+    "u.y.qq.com",
+    "c.y.qq.com",
+    "y.qq.com",
+    "isure.stream.qqmusic.qq.com",
+    "dl.stream.qqmusic.qq.com"
+  ]
 }

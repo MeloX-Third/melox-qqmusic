@@ -29,3 +29,34 @@ test('lyrics decodes UTF-8 in the isolated script and attaches translation', asy
   assert.equal(result.lines[0].text, '原文');
   assert.equal(result.lines[0].translation, '译文');
 });
+
+function playbackReply(purl, sip = []) {
+  return { status: 200, body: JSON.stringify({ code: 0, req_0: { code: 0, data: {
+    sip, midurlinfo: [{ result: 0, purl }],
+  } } }) };
+}
+
+test('playback falls back to the available tier and reports its actual quality', async () => {
+  const requested = [];
+  const result = await plugin.resolvePlayback({ id: 'abc' }, 'hiResolution', { http: { async request({ body, headers }) {
+    assert.equal(headers['Content-Type'], 'application/json');
+    assert.equal(headers.Cookie, undefined);
+    const { req_0 } = JSON.parse(body);
+    const filename = req_0.param.filename[0];
+    requested.push(filename);
+    return playbackReply(requested.length === 2 ? filename + '?key=fixture' : '', ['http://dl.stream.qqmusic.qq.com/']);
+  } } });
+  assert.deepEqual(requested, ['F000abcabc.flac', 'M800abcabc.mp3']);
+  assert.equal(result.url, 'https://dl.stream.qqmusic.qq.com/M800abcabc.mp3?key=fixture');
+  assert.equal(result.actualQuality, 'high');
+  assert.equal(result.bitrate, 320000);
+});
+
+test('playback rejects unexpected origins and handles unavailable tracks', async () => {
+  for (const url of ['https://isure.stream.qqmusic.qq.com.example.org/track.mp3', '//example.org/track.mp3', '']) {
+    const result = await plugin.resolvePlayback({ id: 'abc' }, 'standard', { http: { async request() {
+      return playbackReply(url);
+    } } });
+    assert.equal(result.type, 'unavailable');
+  }
+});

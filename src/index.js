@@ -6,8 +6,8 @@
   const list = value => Array.isArray(value) ? value : [];
   const fail = code => { throw { code }; };
 
-  async function request(host, url, body) {
-    const response = await host.http.request({ url, headers,
+  async function request(host, url, body, requestHeaders = headers) {
+    const response = await host.http.request({ url, headers: requestHeaders,
       ...(body === undefined ? {} : { method: 'POST', body: JSON.stringify(body) }) });
     if (response.status === 429) fail('RATE_LIMITED');
     if (response.status === 401 || response.status === 403) fail('LOGIN_REQUIRED');
@@ -68,6 +68,39 @@
     return result.sort((left, right) => left.timeMs - right.timeMs).slice(0, 2000);
   }
 
+  const standard = { prefix: 'M500', format: 'mp3', actualQuality: 'standard', bitrate: 128000 };
+  const high = { prefix: 'M800', format: 'mp3', actualQuality: 'high', bitrate: 320000 };
+  const lossless = { prefix: 'F000', format: 'flac', actualQuality: 'lossless' };
+
+  function playbackCandidates(quality) {
+    const fallback = [lossless, high, standard];
+    switch (quality) {
+      case 'standard': return [standard];
+      case 'high': return [high, standard];
+      case 'immersive': return [
+        { prefix: 'Q001', format: 'flac', actualQuality: 'immersive' },
+        { prefix: 'Q000', format: 'flac', actualQuality: 'immersive' },
+        ...fallback,
+      ];
+      case 'master': return [{ prefix: 'AI00', format: 'flac', actualQuality: 'master' }, ...fallback];
+      default: return fallback;
+    }
+  }
+
+  function mediaUrl(path, origins) {
+    if (typeof path !== 'string' || !path || /[\s\x00-\x1f\\]/.test(path)) return null;
+    const originPattern = /^https?:\/\/(isure|dl)\.stream\.qqmusic\.qq\.com/i;
+    if (/^https?:/i.test(path)) {
+      const origin = originPattern.exec(path)?.[0];
+      return origin && path[origin.length] === '/' ? `https://${path.slice(path.indexOf('://') + 3)}` : null;
+    }
+    if (!/^[a-z0-9][a-z0-9._%-]*\.(mp3|flac)(?:\?|$)/i.test(path)) return null;
+    const origin = list(origins).find(value => typeof value === 'string' && originPattern.test(value) &&
+      /^https?:\/\/[^/]+\/?$/i.test(value) && value.replace(/\/$/, '') === originPattern.exec(value)?.[0]);
+    const hostname = origin?.replace(/^https?:\/\//i, '').replace(/\/$/, '') ?? 'isure.stream.qqmusic.qq.com';
+    return `https://${hostname}/${path}`;
+  }
+
   globalThis.meloxPlugin = {
     async search(query, page, pageSize, host) {
       const empty = { items: [], page, pageSize, hasMore: false };
@@ -87,6 +120,28 @@
       const knownTotal = Number.isSafeInteger(total) && total >= 0;
       return { ...empty, items: rows.map(track).filter(Boolean), ...(knownTotal ? { total } : {}),
         hasMore: rows.length > 0 && (knownTotal ? page * size < total : rows.length === size) };
+    },
+    async resolvePlayback(item, quality, host) {
+      if (!validMid(item.id)) return { type: 'unavailable' };
+      const guid = String(Math.floor(1000000000 + Math.random() * 9000000000));
+      for (const { prefix, format, actualQuality, bitrate } of playbackCandidates(quality)) {
+        const response = await request(host, 'https://u.y.qq.com/cgi-bin/musicu.fcg', {
+          comm: { ct: 11, cv: 14090008, v: 14090008, qq: '0', authst: '', tmeAppID: 'qqmusic', format: 'json' },
+          req_0: { module: 'music.vkey.GetVkey', method: 'UrlGetVkey', param: {
+            uin: '0', filename: [`${prefix}${item.id}${item.id}.${format}`], guid,
+            songmid: [item.id], songtype: [0], ctx: 0,
+          } },
+        }, { ...headers, 'Content-Type': 'application/json', 'User-Agent': 'QQMusic 14090008(android 15)' });
+        const reply = response?.req_0;
+        if (response?.code !== 0 || reply?.code !== 0 || !Array.isArray(reply.data?.midurlinfo)) {
+          fail('NETWORK_REQUEST_FAILED');
+        }
+        const stream = reply.data.midurlinfo[0];
+        if (stream?.result !== 0) continue;
+        const url = mediaUrl(stream.purl, reply.data.sip);
+        if (url) return { type: 'playable', url, format, actualQuality, ...(bitrate ? { bitrate } : {}) };
+      }
+      return { type: 'unavailable' };
     },
     async lyrics(item, host) {
       if (!validMid(item.id)) return { lines: [] };
