@@ -18,12 +18,18 @@
     catch (_) { fail('NETWORK_REQUEST_FAILED'); }
   }
 
+  function artistRef(entry) {
+    const name = label(entry?.name ?? entry?.title, 512);
+    const id = entry?.mid ?? entry?.singerMid;
+    return name ? { name, ...(validMid(id) ? { id } : {}) } : null;
+  }
+
   function track(row) {
     const id = [row?.mid, row?.songmid, row?.songMid, row?.mid?.song].find(validMid);
     if (!id) return null;
     const title = label(row.name ?? row.title ?? row.songname, 1024) || '未知歌曲';
     const artists = list(row.singer ?? row.singers).slice(0, 32)
-      .map(entry => ({ name: label(entry?.name ?? entry?.title, 512) })).filter(entry => entry.name);
+      .map(artistRef).filter(Boolean);
     const albumId = [row.album?.mid, row.albummid, row.albumMid].find(validMid);
     const albumName = label(row.album?.name ?? row.albumname, 1024);
     const durationMs = Math.round(Number(row.interval ?? row.duration) * 1000);
@@ -191,25 +197,159 @@
     });
   }
 
+  const artwork = (type, id) => `https://y.qq.com/music/photo_new/${type}R300x300M000${id}.jpg?max_age=2592000`;
+  const count = value => {
+    if (typeof value !== 'number' && (typeof value !== 'string' || !/^\d+$/.test(value))) return undefined;
+    const parsed = Number(value);
+    return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : undefined;
+  };
+  const numberField = (field, value, max = Number.MAX_SAFE_INTEGER) => {
+    const parsed = count(value);
+    return parsed !== undefined && parsed <= max ? { [field]: parsed } : {};
+  };
+  const textField = (field, value, max) => {
+    const text = label(value, max);
+    return text ? { [field]: text } : {};
+  };
+  const verifiedArtistNames = new Map();
+
+  function playlist(row) {
+    const id = count(row?.dissid ?? row?.id);
+    if (!id) return null;
+    const cover = label(row.imgurl ?? row.picurl, 2048).replace(/^http:/, 'https:');
+    return { id: String(id), title: label(row.dissname ?? row.title, 1024) || 'QQ音乐歌单',
+      ...(typeof cover === 'string' && /^https:\/\/(?:music-file|qpic)\.y\.qq\.com\//.test(cover) && cover.length <= 2048
+        ? { artworkUrl: cover } : {}),
+      ...textField('creatorName', row.creator?.name ?? row.host_nick, 1024),
+      ...textField('description', row.desc ?? row.introduction, 1024),
+      ...numberField('trackCount', row.song_count ?? row.songnum, 2147483647),
+      ...numberField('playCount', row.listennum) };
+  }
+
+  function album(row) {
+    const id = row?.albumMID ?? row?.albumMid;
+    const title = label(row?.albumName, 1024);
+    if (!validMid(id) || !title) return null;
+    const artists = list(row.singer_list).slice(0, 32).map(artistRef).filter(Boolean);
+    return { id, title, artists, artworkUrl: artwork('T002', id),
+      ...textField('releaseDate', row.publicTime ?? row.publishDate, 80),
+      ...numberField('trackCount', row.song_count) };
+  }
+
+  function artist(row) {
+    const id = row?.singerMID ?? row?.mid;
+    const name = label(row?.singerName ?? row?.name, 512);
+    if (!validMid(id) || !name) return null;
+    return { id, name, artworkUrl: artwork('T001', id), ...numberField('songCount', row.songNum),
+      ...numberField('albumCount', row.albumNum) };
+  }
+
+  async function catalogRequest(host, module, method, param, search = false) {
+    const comm = search ? { ct: 11, cv: 0 } : { ct: 24, cv: 4747474, format: 'json' };
+    const data = await request(host, 'https://u.y.qq.com/cgi-bin/musicu.fcg', {
+      comm: { ...comm, platform: 'yqq.json', uin: 0 }, req_0: { module, method, param },
+    });
+    if (data?.code !== 0 || data.req_0?.code !== 0 || !data.req_0.data) fail('NETWORK_REQUEST_FAILED');
+    return data.req_0.data;
+  }
+
+  async function searchCatalog(query, page, pageSize, host, type, key, decode) {
+    if (!query.trim()) return { items: [], page, pageSize, hasMore: false, total: 0 };
+    const size = Math.min(pageSize, 20);
+    const result = await catalogRequest(host, 'music.search.SearchCgiService', 'DoSearchForQQMusicDesktop', {
+      searchid: `${Date.now()}${Math.floor(Math.random() * 9000000 + 1000000)}`,
+      query: query.trim(), search_type: type, num_per_page: size, page_num: page,
+      highlight: false, grp: type !== 0, selectors: {}, vec_selectors: [],
+    }, true);
+    const rows = list(result.body?.[key]?.list).slice(0, size);
+    const total = count(result.meta?.sum);
+    const items = rows.map(decode).filter(Boolean);
+    if (key === 'singer') {
+      for (const item of items) verifiedArtistNames.set(item.id, item.name);
+      while (verifiedArtistNames.size > 128) verifiedArtistNames.delete(verifiedArtistNames.keys().next().value);
+    }
+    return { items, page, pageSize, ...numberField('total', total),
+      hasMore: rows.length > 0 && (total === undefined ? rows.length === size : page * size < total) };
+  }
+
+  async function detailPage(host, page, pageSize, module, method, params, listKey, totalKey) {
+    const offset = (page - 1) * pageSize;
+    if (!Number.isSafeInteger(offset) || offset > 2147483647) fail('NOT_FOUND');
+    const rows = [];
+    let first;
+    let total;
+    let full = false;
+    // Fetch small chunks to keep the upstream responses within the host HTTP limit.
+    while (rows.length < pageSize) {
+      const size = Math.min(10, pageSize - rows.length);
+      const data = await catalogRequest(host, module, method, params(offset + rows.length, size));
+      first ??= data;
+      total ??= count(data[totalKey]);
+      const chunk = list(data[listKey]).slice(0, size);
+      rows.push(...chunk);
+      full = chunk.length === size;
+      if (!full || (total !== undefined && offset + rows.length >= total)) break;
+    }
+    const items = rows.map(row => track(row.songInfo ?? row.trackInfo ?? row)).filter(Boolean);
+    return { first, tracks: { items, page, pageSize, ...numberField('total', total),
+      hasMore: rows.length > 0 && (total === undefined ? full : offset + rows.length < total) } };
+  }
+
   globalThis.meloxPlugin = {
-    async search(query, page, pageSize, host) {
-      const empty = { items: [], page, pageSize, hasMore: false };
-      if (!query.trim()) return { ...empty, total: 0 };
+    search(query, page, pageSize, host) {
+      return searchCatalog(query, page, pageSize, host, 0, 'song', track);
+    },
+    async playlists(page, pageSize, host) {
       const size = Math.min(pageSize, 20);
-      const data = await request(host, 'https://u.y.qq.com/cgi-bin/musicu.fcg', {
-        comm: { ct: 11, cv: 0, platform: 'yqq.json', uin: 0 },
-        req_0: { module: 'music.search.SearchCgiService', method: 'DoSearchForQQMusicDesktop',
-          param: { searchid: `${Date.now()}${Math.floor(Math.random() * 9000000 + 1000000)}`,
-            query: query.trim(), search_type: 0, num_per_page: size, page_num: page,
-            highlight: false, grp: false, selectors: {}, vec_selectors: [] } },
-      });
-      if (data?.code !== 0 || data.req_0?.code !== 0) fail('NETWORK_REQUEST_FAILED');
-      const result = data.req_0.data;
-      const rows = list(result?.body?.song?.list).slice(0, size);
-      const total = Number(result?.meta?.sum);
-      const knownTotal = Number.isSafeInteger(total) && total >= 0;
-      return { ...empty, items: rows.map(track).filter(Boolean), ...(knownTotal ? { total } : {}),
-        hasMore: rows.length > 0 && (knownTotal ? page * size < total : rows.length === size) };
+      const begin = (page - 1) * size;
+      const params = `format=json&platform=yqq.json&categoryId=10000000&sortId=5&sin=${begin}&ein=${begin + size - 1}`;
+      const result = await request(host, `https://c.y.qq.com/splcloud/fcgi-bin/fcg_get_diss_by_tag.fcg?${params}`);
+      if (result?.code !== 0 || !result.data) fail('NETWORK_REQUEST_FAILED');
+      const rows = list(result.data.list).slice(0, size);
+      const total = count(result.data.sum);
+      return { items: rows.map(playlist).filter(Boolean), page, pageSize, ...numberField('total', total),
+        hasMore: rows.length > 0 && (total === undefined ? rows.length === size : begin + rows.length < total) };
+    },
+    searchPlaylists(query, page, pageSize, host) {
+      return searchCatalog(query, page, pageSize, host, 3, 'songlist', playlist);
+    },
+    searchAlbums(query, page, pageSize, host) {
+      return searchCatalog(query, page, pageSize, host, 2, 'album', album);
+    },
+    searchArtists(query, page, pageSize, host) {
+      return searchCatalog(query, page, pageSize, host, 1, 'singer', artist);
+    },
+    async playlistDetail(id, page, pageSize, host) {
+      const numeric = count(id);
+      if (!/^\d+$/.test(id) || !numeric) fail('NOT_FOUND');
+      const data = await detailPage(host, page, pageSize, 'music.srfDissInfo.DissInfo', 'CgiGetDiss',
+        (begin, size) => ({ disstid: numeric, dirid: 0, tag: true, song_begin: begin,
+          song_num: size, userinfo: true, orderlist: true, onlysonglist: false }), 'songlist', 'total_song_num');
+      const summary = playlist(data.first?.dirinfo);
+      if (summary?.id !== id) fail('NOT_FOUND');
+      return { summary, tracks: data.tracks };
+    },
+    async albumDetail(id, page, pageSize, host) {
+      if (!validMid(id)) fail('NOT_FOUND');
+      const numeric = /^\d+$/.test(id) ? count(id) : undefined;
+      const identity = numeric ? { albumId: numeric } : { albumMid: id };
+      const data = await detailPage(host, page, pageSize, 'music.musichallAlbum.AlbumSongList', 'GetAlbumSongList',
+        (begin, num) => ({ ...identity, begin, num }), 'songList', 'totalNum');
+      const info = await catalogRequest(host, 'music.musichallAlbum.AlbumInfoServer', 'GetAlbumDetail',
+        numeric ? identity : { albumMId: id });
+      const summary = album({ ...info.basicInfo, singer_list: info.singer?.singerList, song_count: data.tracks.total });
+      if (!summary || (numeric ? count(info.basicInfo?.albumID) !== numeric : summary.id !== id)) fail('NOT_FOUND');
+      return { summary: { ...summary, id }, tracks: data.tracks };
+    },
+    async artistDetail(id, page, pageSize, host) {
+      if (!validMid(id)) fail('NOT_FOUND');
+      const data = await detailPage(host, page, pageSize, 'musichall.song_list_server', 'GetSingerSongList',
+        (begin, num) => ({ singerMid: id, order: 1, begin, num }), 'songList', 'totalNum');
+      if (data.first?.singerMid !== id) fail('NOT_FOUND');
+      const reference = data.tracks.items.flatMap(item => item.artists).find(entry => entry.id === id);
+      const summary = artist({ mid: id, name: reference?.name ?? verifiedArtistNames.get(id) ?? id,
+        songNum: data.tracks.total });
+      return { summary, tracks: data.tracks };
     },
     async lyrics(item, host) {
       if (!validMid(item.id)) return { lines: [] };

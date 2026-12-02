@@ -59,3 +59,22 @@ test('corrupt QRC falls back to the line-synced endpoint', async () => {
   assert.deepEqual(calls, ['u.y.qq.com', 'c.y.qq.com']);
   assert.equal(result.lines[0].text, 'Hello');
 });
+
+test('catalog pages preserve stable IDs and playlist member order including repeats', async () => {
+  const host = { http: { async request({ body }) {
+    const { method, param } = JSON.parse(body).req_0;
+    if (method === 'DoSearchForQQMusicDesktop') {
+      assert.equal(param.search_type, 1);
+      return withQrc({ meta: { sum: 1 }, body: { singer: { list: [{ singerMID: 'artistA', singerName: 'A' }] } } });
+    }
+    assert.equal(method, 'CgiGetDiss');
+    assert.equal(param.song_begin, 2);
+    return withQrc({ dirinfo: { id: 42, title: 'List' }, total_song_num: 5,
+      songlist: [{ mid: 'repeated', name: 'One' }, { mid: 'repeated', name: 'One' }] });
+  } } };
+  assert.equal((await plugin.searchArtists('A', 1, 20, host)).items[0].id, 'artistA');
+  const detail = await plugin.playlistDetail('42', 2, 2, host);
+  assert.equal(detail.summary.id, '42');
+  assert.deepEqual(Array.from(detail.tracks.items, item => item.id), ['repeated', 'repeated']);
+  assert.equal(detail.tracks.hasMore, true);
+});
