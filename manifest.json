@@ -1,16 +1,22 @@
 {
   "id": "org.melox.qqmusic",
   "name": "QQ音乐",
-  "version": "0.1.6",
+  "version": "0.2.0",
   "apiVersion": 1,
   "entry": "index.js",
   "capabilities": [
     "search",
+    "libraryMutation",
+    "playback",
+    "download",
     "lyrics",
     "playlists",
     "albums",
     "artists",
-    "rankings"
+    "rankings",
+    "authentication",
+    "userLibrary",
+    "ui"
   ],
   "networkDomains": [
     "u.y.qq.com",
@@ -18,6 +24,29 @@
     "y.qq.com",
     "music-file.y.qq.com",
     "qpic.y.qq.com",
-    "y.gtimg.cn"
+    "y.gtimg.cn",
+    "c6.y.qq.com"
+  ],
+  "mediaDomainSuffixes": [
+    "stream.qqmusic.qq.com"
+  ],
+  "authentication": {
+    "type": "session",
+    "domains": [
+      "u.y.qq.com",
+      "c6.y.qq.com"
+    ],
+    "fields": [
+      "uin",
+      "qm_keyst"
+    ],
+    "cookieHeader": "uin={{uin}}; qqmusic_uin={{uin}}; qm_keyst={{qm_keyst}}"
+  },
+  "contributions": [
+    {
+      "id": "login",
+      "title": "登录插件账号",
+      "slot": "pluginDetails"
+    }
   ]
 }

@@ -6,8 +6,8 @@
   const list = value => Array.isArray(value) ? value : [];
   const fail = code => { throw { code }; };
 
-  async function request(host, url, body) {
-    const response = await host.http.request({ url, headers,
+  async function request(host, url, body, authenticated=false, bindings=[]) {
+    const response = await host.http.request({ url, headers, ...(authenticated ? {credential:'active',bindings} : {}),
       ...(body === undefined ? {} : { method: 'POST', body: JSON.stringify(body) }) });
     if (response.status === 429) fail('RATE_LIMITED');
     if (response.status === 401 || response.status === 403) fail('LOGIN_REQUIRED');
@@ -67,7 +67,8 @@
     const albumId = [row.album?.mid, row.albummid, row.albumMid].find(validMid);
     const albumName = label(row.album?.name ?? row.albumname, 1024);
     const durationMs = Math.round(Number(row.interval ?? row.duration) * 1000);
-    return { id, title, ...qualityHint(row), artists: artists.length ? artists : [{ name: '未知歌手' }],
+    const media = [row.file?.media_mid, row.file?.mediaMid, row.media_mid, row.mediaMid].find(validMid);
+    return { id, title, ...(media ? {albumTrackId:media} : {}), ...qualityHint(row), artists: artists.length ? artists : [{ name: '未知歌手' }],
       ...(albumName ? { album: { name: albumName, ...(albumId ? { id: albumId } : {}) } } : {}),
       ...(albumId ? { artworkUrl: `https://y.qq.com/music/photo_new/T002R300x300M000${albumId}.jpg?max_age=2592000` } : {}),
       ...(durationMs > 0 && durationMs <= 86400000 ? { durationMs } : {}) };
@@ -248,10 +249,10 @@
   const verifiedArtistNames = new Map();
 
   function playlist(row) {
-    const id = count(row?.dissid ?? row?.id);
+    const id = count(row?.dissid ?? row?.id ?? row?.tid ?? row?.disstid ?? row?.playlistId);
     if (!id) return null;
     const cover = label(row.imgurl ?? row.picurl, 2048).replace(/^http:/, 'https:');
-    return { id: String(id), title: label(row.dissname ?? row.title, 1024) || 'QQ音乐歌单',
+    return { id: String(id), title: label(row.dissname ?? row.title ?? row.name ?? row.dirName, 1024) || 'QQ音乐歌单',
       ...(typeof cover === 'string' && /^https:\/\/(?:music-file|qpic)\.y\.qq\.com\//.test(cover) && cover.length <= 2048
         ? { artworkUrl: cover } : {}),
       ...textField('creatorName', row.creator?.name ?? row.host_nick, 1024),
@@ -330,7 +331,105 @@
       hasMore: rows.length > 0 && (total === undefined ? full : offset + rows.length < total) } };
   }
 
+  const guestQualities = {
+    standard: [['M500', 'mp3', 'standard', 128000]],
+    high: [['M800', 'mp3', 'high', 320000]],
+    lossless: [['F000', 'flac', 'lossless']],
+    immersive: [['Q001', 'flac', 'immersive'], ['Q000', 'flac', 'immersive']],
+    master: [['AI00', 'flac', 'master']],
+  };
+  const safeCdn = /^https:\/\/(?:[a-z0-9-]+\.)*stream\.qqmusic\.qq\.com\//i;
+  function secureCdn(value) {
+    const https = value.replace(/^http:\/\//i, 'https://');
+    return safeCdn.test(https) && !/[\s\\#]/.test(https) ? https : null;
+  }
+  async function resolveGuestPlayback(item, quality, host) {
+    const mid = item?.id;
+    if (!validMid(mid)) fail('INVALID_ARGUMENT');
+    const orders = {
+      standard: ['standard'], high: ['high', 'standard'],
+      lossless: ['lossless', 'high', 'standard'], hiResolution: ['lossless', 'high', 'standard'],
+      immersive: ['immersive', 'lossless', 'high', 'standard'], master: ['master', 'lossless', 'high', 'standard'],
+    };
+    const order = Object.prototype.hasOwnProperty.call(orders, quality) ? orders[quality] : orders.standard;
+    const guid = String(Math.floor(1000000000 + Math.random() * 8999999999));
+    for (const [prefix, format, actualQuality, bitrate] of order.flatMap(tier => guestQualities[tier])) {
+      const media = validMid(item.albumTrackId) ? item.albumTrackId : mid + mid;
+      const file = `${prefix}${media}.${format}`;
+      const root = await request(host, 'https://u.y.qq.com/cgi-bin/musicu.fcg', {
+        comm: { ct: 11, cv: 14090008, v: 14090008, qq: host.account ? '{{auth.uin}}' : '0', ...(host.account ? {authst:'{{var.jsonKey}}'} : {}), tmeAppID: 'qqmusic', format: 'json' },
+        req_0: { module: 'music.vkey.GetVkey', method: 'UrlGetVkey',
+          param: { uin: host.account ? '{{auth.uin}}' : '0', filename: [file], guid, songmid: [mid], songtype: [0], ctx: 0 } },
+      },Boolean(host.account),[{name:'jsonKey',op:'json_escape',input:'{{auth.qm_keyst}}'}]);
+      if (root.code !== 0 || root.req_0?.code !== 0) continue;
+      const data = root.req_0.data;
+      const result = data?.midurlinfo?.[0];
+      const purl = result?.purl;
+      if ((result?.result ?? 0) !== 0 || typeof purl !== 'string' || !purl) continue;
+      let url = secureCdn(purl);
+      if (!url && /^[A-Za-z0-9][A-Za-z0-9_.-]*\.(?:mp3|flac)\?[^\s\\#]+$/i.test(purl)) {
+        const base = list(data?.sip).filter(value => typeof value === 'string').map(secureCdn)
+          .find(value => value && /^https:\/\/[^/]+\/$/.test(value)) ?? 'https://isure.stream.qqmusic.qq.com/';
+        url = secureCdn(base + purl);
+      }
+      if (url) return { type: 'playable', url, format, actualQuality, ...(bitrate ? { bitrate } : {}) };
+    }
+    return { type: 'loginRequired' };
+  }
+
+  async function profile(host) {
+    if (!host.account) return null;
+    const data = await request(host, 'https://c6.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?g_tk={{var.gtk}}&format=json&inCharset=utf-8&outCharset=utf-8&notice=0&cid=205360838&needNewCode=0&loginUin={{auth.uin}}&hostUin=0&userid={{auth.uin}}&reqfrom=1', undefined, true,
+      [{name:'gtk',op:'djb2_hash33',input:'{{auth.qm_keyst}}'}]);
+    if (data.code!==0) fail('LOGIN_REQUIRED');
+    const root = data.data ?? data;
+    const user = root.creator ?? root.user ?? root.profile ?? root;
+    const id = [user.uin,user.qq,user.userId,root.uin,host.account.accountId].map(v=>String(v??'')).find(v=>/^[1-9]\d{0,19}$/.test(v));
+    if (!id || host.account.accountId && id!==host.account.accountId) fail('LOGIN_REQUIRED');
+    const displayName = label(user.nick ?? user.nickname ?? user.name,120) || 'QQ音乐用户';
+    return {id,displayName};
+  }
+  async function library(page,pageSize,host) {
+    if (!host.account) fail('LOGIN_REQUIRED');
+    const root=await request(host,'https://u.y.qq.com/cgi-bin/musicu.fcg',{
+      comm:{ct:11,cv:14090008,uin:'{{auth.uin}}',authst:'{{var.jsonKey}}',format:'json'},
+      req_0:{module:'music.musicasset.PlaylistBaseRead',method:'GetPlaylistByUin',param:{uin:'{{auth.uin}}'}},
+    },true,[{name:'jsonKey',op:'json_escape',input:'{{auth.qm_keyst}}'}]);
+    if (root.code!==0 || root.req_0?.code!==0) fail('LOGIN_REQUIRED');
+    const rows = root.req_0?.data?.v_playlist;
+    if (!Array.isArray(rows)) fail('NETWORK_REQUEST_FAILED');
+    const offset=(page-1)*pageSize;
+    return {items:rows.slice(offset,offset+pageSize).map(playlist).filter(Boolean),page,pageSize,total:rows.length,hasMore:offset+pageSize<rows.length};
+  }
+
   globalThis.meloxPlugin = {
+    async uiPage(req) { if(req.entry!=='login') throw {code:'INVALID_ARGUMENT'}; return {title:'QQ 音乐登录',template:'connection',controls:[{"id":"qqQr","type":"nativeSignIn","label":"用 QQ 扫码","value":"qqQr"},{"id":"wechatQr","type":"nativeSignIn","label":"用微信扫码","value":"wechatQr"}]}; },
+    async uiAction() { throw {code:'UNSUPPORTED_OPERATION'}; },
+    async libraryMutation({action,song,songType,value}) {
+      if(action!=='favorite'||typeof song!=='string'||!/^[1-9]\d{0,18}$/.test(song)||typeof value!=='boolean'||
+        !Number.isInteger(songType)||songType<0||songType>2147483647) fail('INVALID_ARGUMENT');
+      return {operation:value?'AddSonglist':'DelSonglist',payload:JSON.stringify({dirId:201,tid:0,bFmtUtf8:true,
+        v_songInfo:[{songId:song,songType}]})};
+    },
+    accountSummary:profile,
+    async authenticationStatus(host) {
+      if (!host.account) return {type:'signedOut'};
+      try { return {type:'signedIn',account:await profile(host)}; }
+      catch (error) {
+        if (error?.code==='LOGIN_REQUIRED') return {type:'expired',accountId:host.account.id};
+        throw error;
+      }
+    },
+    userPlaylists:library,
+    async savedAlbums() { throw {code:'UNSUPPORTED_OPERATION'}; },
+    async followedArtists() { throw {code:'UNSUPPORTED_OPERATION'}; },
+    async resolveDownload(item, quality, host) {
+      if (item?.availability === 'previewOnly' || item?.availability === 'unavailable') return { type: 'unavailable' };
+      const result = await globalThis.meloxPlugin.resolvePlayback(item, quality, host);
+      if (result.type === 'preview') return { type: 'unavailable', reason: '试听片段不能作为完整曲目保存' };
+      return result;
+    },
+    resolvePlayback: resolveGuestPlayback,
     search(query, page, pageSize, host) {
       return searchCatalog(query, page, pageSize, host, 0, 'song', track);
     },

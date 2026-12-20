@@ -123,3 +123,27 @@ test('track cards retain file quality and normalize upstream bitrate units', asy
   assert.equal(result.items[1].bestQuality, 'high');
   assert.equal(result.items[2].bestQuality, undefined);
 });
+
+
+test('guest playback preserves actual quality and rejects unrelated CDN hosts', async () => {
+  const filenames = [];
+  const host = { http: { async request({ body, headers }) {
+    const input = JSON.parse(body).req_0;
+    assert.equal(input.param.uin, '0');
+    assert.equal(headers.Cookie, undefined);
+    filenames.push(input.param.filename[0]);
+    const purl = filenames.length === 1 ? 'https://other.example/song.flac' : 'M500abcabc.mp3?vkey=fixture';
+    return withQrc({ midurlinfo: [{ result: 0, purl }], sip: ['https://other.example/', 'https://isure.stream.qqmusic.qq.com/'] });
+  } } };
+  const resolution = await plugin.resolvePlayback({ id: 'abc' }, 'high', host);
+  assert.deepEqual(filenames, ['M800abcabc.mp3', 'M500abcabc.mp3']);
+  assert.equal(resolution.actualQuality, 'standard');
+  assert.equal(resolution.bitrate, 128000);
+  assert.equal(resolution.url, 'https://isure.stream.qqmusic.qq.com/M500abcabc.mp3?vkey=fixture');
+});
+
+test('guest playback does not bypass server authorization', async () => {
+  const host = { http: { async request() { return withQrc({ midurlinfo: [{ result: 104003, purl: '' }] }); } } };
+  assert.equal((await plugin.resolvePlayback({ id: 'abc' }, 'standard', host)).type, 'loginRequired');
+  await assert.rejects(plugin.resolvePlayback({ id: 'invalid/id' }, 'standard', host), { code: 'INVALID_ARGUMENT' });
+});
