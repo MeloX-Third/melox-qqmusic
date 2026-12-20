@@ -11,9 +11,13 @@
     "download",
     "lyrics",
     "playlists",
+    "playlistWrite",
+    "playlistRemoveMember",
+    "favorites",
     "albums",
     "artists",
     "rankings",
+    "homeFeed",
     "authentication",
     "userLibrary",
     "ui"

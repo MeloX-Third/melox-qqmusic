@@ -5,3 +5,5 @@ QQ音乐目录试用插件，支持歌曲搜索、公开歌单、专辑和歌手
 使用 Node.js 执行 `node build.mjs` 生成 `dist/melox-qqmusic-0.2.0.0.melox-plugin`，在 MeloX 的音乐源插件页面导入。执行 `node --test` 验证模拟响应。
 
 插件源码使用 GPL-3.0-only。zlib 解压使用 MIT 许可的 fflate 0.8.2，许可随源码和插件入口分发。打包脚本的许可见 `BUILD-SCRIPT-LICENSE`。
+
+开发分支：游客首页包括推荐歌单、新歌和分组排行榜。三栏使用公开目录请求，不携带选中账号的凭据；新歌保留歌曲 MID 与媒体 MID 的区分。

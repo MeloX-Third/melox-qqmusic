@@ -61,7 +61,7 @@
   function track(row) {
     const id = [row?.mid, row?.songmid, row?.songMid, row?.mid?.song].find(validMid);
     if (!id) return null;
-    const title = label(row.name ?? row.title ?? row.songname, 1024) || '未知歌曲';
+    const title = label(row.name ?? row.title ?? row.songname ?? row.songname_hilight, 1024) || '未知歌曲';
     const artists = list(row.singer ?? row.singers).slice(0, 32)
       .map(artistRef).filter(Boolean);
     const albumId = [row.album?.mid, row.albummid, row.albumMid].find(validMid);
@@ -288,6 +288,81 @@
     return data.req_0.data;
   }
 
+  // These three anonymous reads are the same public catalog operations used by the old home.
+  const publicArt = (...values) => values.map(value => label(value, 2048).replace(/^http:/, 'https:')).find(url =>
+    /^https:\/\/(?:music-file\.y\.qq\.com|qpic\.y\.qq\.com|y\.gtimg\.cn|y\.qq\.com)\/[^\s\\#]+$/.test(url));
+  const firstLabel = (...values) => values.map(value => label(value, 1024)).find(Boolean);
+  const firstList = (...values) => values.find(Array.isArray) ?? [];
+
+  function recommendedPlaylist(row) {
+    const basic = row?.Playlist?.basic ?? row?.basic ?? row;
+    if (!basic || typeof basic !== 'object') return null;
+    const id = [basic.id, basic.tid, basic.dissid, basic.disstid, basic.playlistId].map(count).find(value => value > 0);
+    if (!id) return null;
+    const artworkUrl = publicArt(basic.picurl, basic.picUrl, basic.logo, basic.coverUrl, basic.bigpicUrl, basic.cover?.default_url);
+    return {id: String(id), title: firstLabel(basic.title, basic.dissname, basic.name, basic.dirName) || 'QQ音乐歌单',
+      ...(artworkUrl ? {artworkUrl} : {}),
+      ...textField('creatorName', firstLabel(basic.creator?.nick, basic.creator?.nickname, basic.creator?.name,
+        basic.nick, basic.nickname, basic.creatorNick), 1024),
+      ...textField('description', firstLabel(basic.desc, basic.description), 1024),
+      ...numberField('trackCount', basic.songnum ?? basic.songNum ?? basic.song_cnt, 2147483647),
+      ...numberField('playCount', basic.listennum ?? basic.playCnt ?? basic.play_cnt)};
+  }
+
+  function homeRanking(row) {
+    const id = [row?.topId, row?.id].map(count).find(value => value > 0);
+    if (!id) return null;
+    const artworkUrl = publicArt(row.frontPicUrl, row.headPicUrl, row.cover);
+    const preview = list(row.song).slice(0, 3).flatMap(song => {
+      const title = firstLabel(song?.title, song?.name);
+      const artist = firstLabel(song?.singerName, song?.singer_name);
+      return title ? [artist ? `${title} · ${artist}` : title] : [];
+    }).join('  /  ');
+    return {id: String(id), title: firstLabel(row.title, row.titleDetail, row.name) || 'QQ音乐排行榜',
+      ...(artworkUrl ? {artworkUrl} : {}),
+      ...textField('subtitle', preview || firstLabel(row.titleSub, row.period, row.updateTime), 1024)};
+  }
+
+  function homeRows(raw, decode, limit) {
+    const seen = new Set();
+    const result = [];
+    for (const row of raw) {
+      const value = decode(row);
+      if (value && !seen.has(value.id)) {
+        seen.add(value.id);
+        result.push(value);
+        if (result.length === limit) break;
+      }
+    }
+    return result;
+  }
+
+  async function homeSection(limit, load) {
+    if (!Number.isInteger(limit) || limit < 0 || limit > 100) fail('INVALID_ARGUMENT');
+    if (limit === 0) return [];
+    try { return await load(); }
+    catch (error) {
+      if (error?.code === 'CANCELLED' || error?.code === 'RATE_LIMITED') throw error;
+      return [];
+    }
+  }
+
+  async function homeFeed(p, n, r, host) {
+    const recommendedPlaylists = await homeSection(p, async () => {
+      const data = await catalogRequest(host, 'music.playlist.PlaylistSquare', 'GetRecommendFeed', {From: 0, Size: Math.min(p, 30)});
+      return homeRows(firstList(data.List, data.list, data.songlists), recommendedPlaylist, p);
+    });
+    const newSongs = await homeSection(n, async () => {
+      const data = await catalogRequest(host, 'newsong.NewSongServer', 'get_new_song_info', {type: 5});
+      return homeRows(firstList(data.songlist, data.songs), row => track(row?.songInfo ?? row?.trackInfo ?? row), n);
+    });
+    const rankings = await homeSection(r, async () => {
+      const data = await catalogRequest(host, 'music.musicToplist.Toplist', 'GetAll', {});
+      return homeRows(list(data.group).flatMap(group => firstList(group?.toplist, group?.list)), homeRanking, r);
+    });
+    return {recommendedPlaylists, newSongs, rankings};
+  }
+
   async function searchCatalog(query, page, pageSize, host, type, key, decode) {
     if (!query.trim()) return { items: [], page, pageSize, hasMore: false, total: 0 };
     const size = Math.min(pageSize, 20);
@@ -307,7 +382,7 @@
       hasMore: rows.length > 0 && (total === undefined ? rows.length === size : page * size < total) };
   }
 
-  async function detailPage(host, page, pageSize, module, method, params, listKey, totalKey) {
+  async function detailPage(host, page, pageSize, module, method, params, listKey, totalKey, privatePlaylistId) {
     const limit = Math.min(pageSize, 30);
     const offset = (page - 1) * limit;
     if (!Number.isSafeInteger(offset) || offset > 2147483647) fail('NOT_FOUND');
@@ -318,15 +393,22 @@
     // Fetch small chunks to keep the upstream responses within the host HTTP limit.
     while (rows.length < limit) {
       const size = Math.min(10, limit - rows.length);
-      const data = await catalogRequest(host, module, method, params(offset + rows.length, size));
+      const query = params(offset + rows.length, size);
+      const data = privatePlaylistId ? await privateLibraryRead(host, module, method, query)
+        : await catalogRequest(host, module, method, query);
+      if (privatePlaylistId && (!first || data.dirinfo != null) && playlist(data.dirinfo)?.id !== privatePlaylistId) fail('NOT_FOUND');
       first ??= data;
-      total ??= count(typeof totalKey === 'function' ? totalKey(data) : data[totalKey]);
+      const observedTotal = count(typeof totalKey === 'function' ? totalKey(data) : data[totalKey]);
+      if (privatePlaylistId && total !== undefined && observedTotal !== undefined && total !== observedTotal) fail('CONFLICT');
+      total ??= observedTotal;
+      if (privatePlaylistId && !Array.isArray(data[listKey])) fail('NETWORK_REQUEST_FAILED');
       const chunk = list(data[listKey]).slice(0, size);
       rows.push(...chunk);
       full = chunk.length === size;
       if (!full || (total !== undefined && offset + rows.length >= total)) break;
     }
-    const items = rows.map(row => track(row.songInfo ?? row.trackInfo ?? row)).filter(Boolean);
+    const items = rows.map(row => track(row?.songInfo ?? row?.trackInfo ?? row)).filter(Boolean);
+    if (privatePlaylistId && items.length !== rows.length) fail('CONFLICT');
     return { first, tracks: { items, page, pageSize, ...numberField('total', total),
       hasMore: rows.length > 0 && (total === undefined ? full : offset + rows.length < total) } };
   }
@@ -387,24 +469,62 @@
     const id = [user.uin,user.qq,user.userId,root.uin,host.account.accountId].map(v=>String(v??'')).find(v=>/^[1-9]\d{0,19}$/.test(v));
     if (!id || host.account.accountId && id!==host.account.accountId) fail('LOGIN_REQUIRED');
     const displayName = label(user.nick ?? user.nickname ?? user.name,120) || 'QQ音乐用户';
-    return {id,displayName};
+    const avatar = label(user.headpic ?? user.avatarUrl ?? user.avatar ?? root.headpic,2048).replace(/^http:/,'https:');
+    const avatarUrl = /^https:\/\/(?:music-file\.y\.qq\.com|qpic\.y\.qq\.com|y\.gtimg\.cn|y\.qq\.com)\/[^\s\\#]+$/.test(avatar) ? avatar : undefined;
+    return {id,displayName,...(avatarUrl ? {avatarUrl} : {})};
   }
-  async function library(page,pageSize,host) {
+  async function privateLibraryRead(host, module, method, param) {
     if (!host.account) fail('LOGIN_REQUIRED');
     const root=await request(host,'https://u.y.qq.com/cgi-bin/musicu.fcg',{
       comm:{ct:11,cv:14090008,uin:'{{auth.uin}}',authst:'{{var.jsonKey}}',format:'json'},
-      req_0:{module:'music.musicasset.PlaylistBaseRead',method:'GetPlaylistByUin',param:{uin:'{{auth.uin}}'}},
+      req_0:{module,method,param},
     },true,[{name:'jsonKey',op:'json_escape',input:'{{auth.qm_keyst}}'}]);
     if (root.code!==0 || root.req_0?.code!==0) fail('LOGIN_REQUIRED');
-    const rows = root.req_0?.data?.v_playlist;
+    if (!root.req_0.data) fail('NETWORK_REQUEST_FAILED');
+    return root.req_0.data;
+  }
+  async function library(page,pageSize,host) {
+    const data=await privateLibraryRead(host,'music.musicasset.PlaylistBaseRead','GetPlaylistByUin',{uin:'{{auth.uin}}'});
+    const rows = data.v_playlist;
     if (!Array.isArray(rows)) fail('NETWORK_REQUEST_FAILED');
     const offset=(page-1)*pageSize;
     return {items:rows.slice(offset,offset+pageSize).map(playlist).filter(Boolean),page,pageSize,total:rows.length,hasMore:offset+pageSize<rows.length};
   }
 
   globalThis.meloxPlugin = {
-    async uiPage(req) { if(req.entry!=='login') throw {code:'INVALID_ARGUMENT'}; return {title:'QQ 音乐登录',template:'connection',controls:[{"id":"qqQr","type":"nativeSignIn","label":"用 QQ 扫码","value":"qqQr"},{"id":"wechatQr","type":"nativeSignIn","label":"用微信扫码","value":"wechatQr"}]}; },
+    async uiPage(req) { if(req.entry!=='login') throw {code:'INVALID_ARGUMENT'}; return {title:'QQ 音乐登录',template:'connection',controls:[{"id":"qqQr","type":"nativeSignIn","label":"用 QQ 扫码","value":"qqQr"},{"id":"wechatQr","type":"nativeSignIn","label":"用微信扫码","value":"wechatQr"},{"id":"qqSms","type":"nativeSignIn","label":"用手机号验证","value":"qqSms"}]}; },
     async uiAction() { throw {code:'UNSUPPORTED_OPERATION'}; },
+    async writablePlaylists(_page, _size, host) {
+      if (!host.account) fail('LOGIN_REQUIRED');
+      if (!host.nativeCatalog?.qqOwnedPlaylist) fail('UNSUPPORTED_OPERATION');
+      return host.nativeCatalog.qqOwnedPlaylist();
+    },
+    async addTrackToPlaylist(track, playlist, host) {
+      if (!host.account) fail('LOGIN_REQUIRED');
+      if (!host.nativeCatalog?.qqOwnedPlaylist) fail('UNSUPPORTED_OPERATION');
+      if (typeof track?.id !== 'string' || !/^[A-Za-z0-9]{1,40}$/.test(track.id) ||
+          typeof playlist !== 'string' || !/^[1-9]\d{0,18}$/.test(playlist)) fail('INVALID_ARGUMENT');
+      await host.nativeCatalog.qqOwnedPlaylist({id:playlist,song:track.id});
+    },
+    async removePlaylistMember(id, member, host) {
+      if (!host.account) fail('LOGIN_REQUIRED');
+      if (!host.nativeCatalog?.qqOwnedPlaylist) fail('UNSUPPORTED_OPERATION');
+      if (typeof id !== 'string' || !/^[1-9]\d{0,18}$/.test(id) ||
+          typeof member !== 'string' || !/^q1\.(0|[1-9]\d{0,2})\.[a-f0-9]{64}\.[a-f0-9]{64}$/.test(member)) fail('INVALID_ARGUMENT');
+      await host.nativeCatalog.qqOwnedPlaylist({id, member});
+    },
+    async isFavorite(track, host) {
+      if (!host.account) fail('LOGIN_REQUIRED');
+      if (!host.nativeCatalog?.qqOwnedPlaylist) fail('UNSUPPORTED_OPERATION');
+      if (typeof track?.id !== 'string' || !/^[A-Za-z0-9]{1,40}$/.test(track.id)) fail('INVALID_ARGUMENT');
+      return host.nativeCatalog.qqOwnedPlaylist();
+    },
+    async setFavorite(track, favorite, host) {
+      if (!host.account) fail('LOGIN_REQUIRED');
+      if (!host.nativeCatalog?.qqOwnedPlaylist) fail('UNSUPPORTED_OPERATION');
+      if (typeof track?.id !== 'string' || !/^[A-Za-z0-9]{1,40}$/.test(track.id) || typeof favorite !== 'boolean') fail('INVALID_ARGUMENT');
+      await host.nativeCatalog.qqOwnedPlaylist({song:track.id,favorite});
+    },
     async libraryMutation({action,song,songType,value}) {
       if(action!=='favorite'||typeof song!=='string'||!/^[1-9]\d{0,18}$/.test(song)||typeof value!=='boolean'||
         !Number.isInteger(songType)||songType<0||songType>2147483647) fail('INVALID_ARGUMENT');
@@ -430,6 +550,7 @@
       return result;
     },
     resolvePlayback: resolveGuestPlayback,
+    homeFeed,
     search(query, page, pageSize, host) {
       return searchCatalog(query, page, pageSize, host, 0, 'song', track);
     },
@@ -458,10 +579,21 @@
       if (!/^\d+$/.test(id) || !numeric) fail('NOT_FOUND');
       const data = await detailPage(host, page, pageSize, 'music.srfDissInfo.DissInfo', 'CgiGetDiss',
         (begin, size) => ({ disstid: numeric, dirid: 0, tag: true, song_begin: begin,
-          song_num: size, userinfo: true, orderlist: true, onlysonglist: false }), 'songlist', 'total_song_num');
+          song_num: size, userinfo: true, orderlist: true, onlysonglist: false }), 'songlist', 'total_song_num', host.account ? id : undefined);
       const summary = playlist(data.first?.dirinfo);
       if (summary?.id !== id) fail('NOT_FOUND');
-      return { summary, tracks: data.tracks };
+      const result = { summary, tracks: data.tracks };
+      if (!host.account || !host.nativeCatalog?.qqOwnedMembers) return result;
+      let proof;
+      try { proof = await host.nativeCatalog.qqOwnedMembers(); }
+      catch (error) { if (error?.code === 'CANCELLED') throw error; }
+      const rows = proof?.rows;
+      if (!Array.isArray(rows) || rows.length === 0 || rows.length !== data.tracks.items.length ||
+          proof.total !== data.tracks.total || proof.hasMore !== data.tracks.hasMore ||
+          !rows.every((row, index) => row?.mid === data.tracks.items[index].id &&
+            typeof row.member === 'string' && /^q1\.(0|[1-9]\d{0,2})\.[a-f0-9]{64}\.[a-f0-9]{64}$/.test(row.member)) ||
+          new Set(rows.map(row => row.member)).size !== rows.length) return result;
+      return { ...result, summary: { ...summary, isEditable: true }, memberIds: rows.map(row => row.member) };
     },
     async albumDetail(id, page, pageSize, host) {
       if (!validMid(id)) fail('NOT_FOUND');
