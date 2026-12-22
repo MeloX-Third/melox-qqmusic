@@ -494,8 +494,26 @@
   globalThis.meloxPlugin = {
     async uiPage(req) { if(req.entry!=='login') throw {code:'INVALID_ARGUMENT'}; return {title:'QQ 音乐登录',template:'connection',controls:[{"id":"qqQr","type":"nativeSignIn","label":"用 QQ 扫码","value":"qqQr"},{"id":"wechatQr","type":"nativeSignIn","label":"用微信扫码","value":"wechatQr"},{"id":"qqSms","type":"nativeSignIn","label":"用手机号验证","value":"qqSms"}]}; },
     async uiAction() { throw {code:'UNSUPPORTED_OPERATION'}; },
-    async writablePlaylists(_page, _size, host) {
+    async writablePlaylists(page, pageSize, host) {
       if (!host.account) fail('LOGIN_REQUIRED');
+      if (typeof host.catalogRead === 'function') {
+        if (!Number.isInteger(page) || page<1 || page>100 || !Number.isInteger(pageSize) || pageSize<1 || pageSize>100) fail('INVALID_ARGUMENT');
+        const response=await host.catalogRead('qq.channel.ownedPlaylists.snapshot.v1',{});
+        const data=response?.data;
+        if(response?.status!==200 || data?.complete!==true || !Array.isArray(data.rows) || data.rows.length>10000) fail('CONFLICT');
+        const ids=new Map(),dirs=new Map();
+        for(const row of data.rows){
+          if(!row || typeof row.id!=='string'||!/^[1-9]\d{0,18}$/.test(row.id) ||
+            !Number.isInteger(row.directory)||row.directory<1||row.directory>2147483647||
+            typeof row.unambiguous!=='boolean'||typeof row.title!=='string'||!row.title.trim()||row.title.length>512||
+            (row.trackCount!=null && (!Number.isInteger(row.trackCount)||row.trackCount<0||row.trackCount>2147483647))) fail('CONFLICT');
+          ids.set(row.id,(ids.get(row.id)||0)+1);dirs.set(row.directory,(dirs.get(row.directory)||0)+1);
+        }
+        const all=data.rows.filter(r=>r.unambiguous && r.directory!==201 && ids.get(r.id)===1 && dirs.get(r.directory)===1);
+        const at=(page-1)*pageSize;
+        const items=all.slice(at,at+pageSize).map(r=>({id:r.id,title:r.title.trim(),isEditable:true,...(r.trackCount==null?{}:{trackCount:r.trackCount})}));
+        return {items,page,pageSize,total:all.length,hasMore:at+pageSize<all.length};
+      }
       if (!host.nativeCatalog?.qqOwnedPlaylist) fail('UNSUPPORTED_OPERATION');
       return host.nativeCatalog.qqOwnedPlaylist();
     },
