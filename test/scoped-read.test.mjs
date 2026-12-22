@@ -21,3 +21,15 @@ test('V2 does not downgrade on refusal, partial projection, invalid identity, in
  await assert.rejects(p.writablePlaylists(1,1,{...host(null),catalogRead(){throw {code:'CANCELLED'}}}),{code:'CANCELLED'});
  await assert.rejects(p.writablePlaylists(1,1,{...host(null),account:null}),{code:'LOGIN_REQUIRED'});
 });
+test('bound QQ private detail keeps repeated occurrences, distinct proved positions and exact large public ids',async()=>{
+ const id='9007199254740993', snapshot='a'.repeat(64), member=i=>'q1.'+i+'.'+snapshot+'.'+'b'.repeat(64);
+ const rows=[0,1].map(i=>({mid:'Repeat',song:{mid:'Repeat',name:'T'},member:member(i)}));
+ const data={id,offset:0,total:2,editable:true,title:'T',rows};
+ const h=(over={})=>({account:{id:'current'},catalogRead(op,args){assert.equal(op,'qq.channel.playlistDetail.page.v1');assert.equal(JSON.stringify(args),'{}');return {status:200,data:{...data,...over}};},
+  nativeCatalog:{qqOwnedMembers(){assert.fail('no fallback')}},http:{request(){assert.fail('no extra network')}}});
+ const r=await p.playlistDetail(id,1,10,h());assert.deepEqual(Array.from(r.tracks.items,x=>x.id),['Repeat','Repeat']);assert.deepEqual(Array.from(r.memberIds),[member(0),member(1)]);
+ for(const changed of [{id:'1'}, {offset:1},{rows:[rows[0],rows[0]]},{rows:[rows[0],{...rows[1],mid:'Other'}]}, {rows:[rows[0],{...rows[1],member:member(1).replace(snapshot,'d'.repeat(64))}]},{editable:false}])
+  await assert.rejects(p.playlistDetail(id,1,10,h(changed)),{code:'CONFLICT'});
+ const ro=await p.playlistDetail(id,1,10,h({editable:false,rows:rows.map(({member,...row})=>row)}));assert.equal(ro.memberIds,undefined);
+ await assert.rejects(p.playlistDetail(id,1,10,{...h(),catalogRead(){throw {code:'CANCELLED'}}}),{code:'CANCELLED'});
+});

@@ -593,6 +593,33 @@
       return searchCatalog(query, page, pageSize, host, 1, 'singer', artist);
     },
     async playlistDetail(id, page, pageSize, host) {
+      if (host.account && typeof host.catalogRead === 'function') {
+        if(typeof id!=='string'||!/^[1-9]\d{0,18}$/.test(id)||!Number.isInteger(page)||page<1||page>300||
+          !Number.isInteger(pageSize)||pageSize<1||pageSize>100) fail('INVALID_ARGUMENT');
+        const reply=await host.catalogRead('qq.channel.playlistDetail.page.v1',{});
+        const d=reply?.data,limit=Math.min(pageSize,30),offset=(page-1)*limit;
+        if(reply?.status!==200||d?.id!==id||d.offset!==offset||typeof d.editable!=='boolean'||
+          !Number.isSafeInteger(d.total)||d.total<0||!Array.isArray(d.rows)||
+          d.rows.length!==Math.min(limit,Math.max(0,d.total-offset))||typeof d.title!=='string'||!d.title.trim()) fail('CONFLICT');
+        const items=[],members=[],seen=new Set();
+        for(const row of d.rows) {
+          const item=track(row?.song);
+          if(!item||item.id!==row.mid) fail('CONFLICT');
+          if(d.editable) {
+            const match=typeof row.member==='string'&&/^q1\.(0|[1-9]\d{0,2})\.([a-f0-9]{64})\.[a-f0-9]{64}$/.exec(row.member);
+            if(!match||Number(match[1])!==offset+items.length||seen.has(row.member)||
+              (members.length&&members[0].split('.')[2]!==match[2])) fail('CONFLICT');
+            members.push(row.member);seen.add(row.member);
+          } else if(row.member!==undefined) fail('CONFLICT');
+          items.push(item);
+        }
+        const summary={id,title:label(d.title,1024),trackCount:d.total,isEditable:d.editable,
+          ...textField('description',d.description,1024),...textField('creatorName',d.creatorName,1024)};
+        const artworkUrl=publicArt(d.artworkUrl);if(artworkUrl)summary.artworkUrl=artworkUrl;
+        return {summary,tracks:{items,page,pageSize,total:d.total,hasMore:offset+items.length<d.total},
+          ...(d.editable&&members.length?{memberIds:members}:{})};
+      }
+
       const numeric = count(id);
       if (!/^\d+$/.test(id) || !numeric) fail('NOT_FOUND');
       const data = await detailPage(host, page, pageSize, 'music.srfDissInfo.DissInfo', 'CgiGetDiss',
